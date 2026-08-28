@@ -308,15 +308,21 @@ impl GPUController {
                 .as_secs()
                 >= 2
             {
-                let timestamp_micros = last_seen_timestamp
-                    .duration_since(UNIX_EPOCH)
-                    .with_context(|| "Failed to get Unix timestamp")?
-                    .as_micros() as u64;
-                let process_utilization_stats =
-                    nvml_device.process_utilization_stats(Some(timestamp_micros));
-                if process_utilization_stats.is_err() {
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
+                match nvml_device.utilization_rates() {
+                    Ok(rates) => {
+                        // Use the device-wide SM utilization (same scale as
+                        // nvidia-smi) rather than per-process utilization stats:
+                        // the latter stop being reported entirely once no process
+                        // runs kernels, which can latch this controller at 0%.
+                        let others_util = rates.gpu.saturating_sub(self_util);
+                        self_util = self.target_util.saturating_sub(others_util);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to query NVIDIA GPU {} utilization: {e:#}",
+                            self.device_id
+                        );
+                    }
                 }
                 match nvml_device.running_compute_processes_count() {
                     Ok(count) if count <= 1 && self.mem_reserve_bytes > 0 => {
@@ -337,13 +343,6 @@ impl GPUController {
                         log::warn!("Failed to get running processes count: {e}");
                     }
                 }
-                let sum_of_util = process_utilization_stats
-                    .unwrap()
-                    .iter()
-                    .map(|stat| stat.sm_util)
-                    .sum::<u32>();
-                let others_util = sum_of_util.saturating_sub(self_util);
-                self_util = self.target_util.saturating_sub(others_util);
                 last_seen_timestamp = toc;
             }
 
